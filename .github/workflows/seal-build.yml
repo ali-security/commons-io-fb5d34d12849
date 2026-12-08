@@ -1,0 +1,126 @@
+name: seal-build
+
+# Upstream Commons IO 2.0.1 has no GitHub Actions CI (it built with Maven from
+# pom.xml / commons-parent 15). This workflow reproduces that build:
+#   mvn package  -> target/commons-io-2.0.1.jar, running the full surefire suite
+#                   configured in pom.xml (forkMode=pertest, -Xmx25M).
+# The release jar was built with Sun JDK 1.5.0_22 (MANIFEST Build-Jdk), so the
+# real build and the tests run on that JDK. JDK 5 cannot negotiate TLS 1.2 with
+# Maven Central, so a first Maven pass on JDK 8 only downloads the plugins and
+# dependencies into ~/.m2; the real build then runs offline on JDK 5 with
+# Maven 3.0.5 (the newest Maven that still runs on Java 5).
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Space- or comma-separated test class names to run instead of the full suite"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 8 (dependency download only)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '8'
+          cache: maven
+
+      - name: Cache Sun JDK 1.5.0_22 and Maven 3.0.5
+        id: tools-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/tools/jdk1.5.0_22
+            ~/tools/apache-maven-3.0.5
+          key: ${{ runner.os }}-${{ runner.arch }}-jdk1.5.0_22-maven-3.0.5
+
+      - name: Install Sun JDK 1.5.0_22 and Maven 3.0.5
+        if: steps.tools-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/tools" && cd "$HOME/tools"
+          curl -fsSL -o jdk.bin https://archive.org/download/jdk-1_5_0_22-linux-i586/jdk-1_5_0_22-linux-amd64.bin
+          chmod +x jdk.bin
+          sh ./jdk.bin < <(yes yes) > /dev/null
+          rm -f jdk.bin
+          curl -fsSL https://archive.apache.org/dist/maven/maven-3/3.0.5/binaries/apache-maven-3.0.5-bin.tar.gz | tar -xz -C "$HOME/tools"
+
+      - name: Show toolchain
+        shell: bash
+        run: |
+          "$HOME/tools/jdk1.5.0_22/bin/java" -version
+          JAVA_HOME="$HOME/tools/jdk1.5.0_22" "$HOME/tools/apache-maven-3.0.5/bin/mvn" -version
+
+      - name: Download plugins and dependencies (JDK 8, online)
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Maven 3.0.5 defaults to http://repo.maven.apache.org, which now answers 501; mirror it over https.
+          mkdir -p "$HOME/.m2"
+          cat > "$HOME/.m2/settings.xml" <<'EOF'
+          <settings>
+            <mirrors>
+              <mirror>
+                <id>central-https</id>
+                <mirrorOf>*</mirrorOf>
+                <url>https://repo.maven.apache.org/maven2</url>
+              </mirror>
+            </mirrors>
+          </settings>
+          EOF
+          # Runs one test class so the surefire JUnit provider is resolved too.
+          "$HOME/tools/apache-maven-3.0.5/bin/mvn" -B clean package -Dtest=EndianUtilsTest -DfailIfNoTests=false
+          "$HOME/tools/apache-maven-3.0.5/bin/mvn" -B -q clean
+
+      - name: Build and test (JDK 1.5.0_22, offline)
+        shell: bash
+        env:
+          TEST_FILTER: ${{ inputs.test-filter }}
+        run: |
+          set -euo pipefail
+          export JAVA_HOME="$HOME/tools/jdk1.5.0_22"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          MVN="$HOME/tools/apache-maven-3.0.5/bin/mvn"
+          if [ -n "$TEST_FILTER" ]; then
+            "$MVN" -B -o clean package -Dtest="$(echo "$TEST_FILTER" | tr ' ' ',')" -DfailIfNoTests=false
+          else
+            "$MVN" -B -o clean package
+          fi
+
+      - name: Test report
+        if: always()
+        shell: bash
+        run: |
+          python3 - target/surefire-reports <<'EOF'
+          import glob, sys, xml.etree.ElementTree as ET
+          tot = fail = err = skip = 0
+          skipped = []
+          for f in sorted(glob.glob(sys.argv[1] + "/TEST-*.xml")):
+              s = ET.parse(f).getroot()
+              t, fl, e, sk = (int(s.get(k) or 0) for k in ("tests", "failures", "errors", "skipped"))
+              tot += t; fail += fl; err += e; skip += sk
+              for c in s.iter("testcase"):
+                  if c.find("skipped") is not None:
+                      skipped.append("%s.%s" % (c.get("classname"), c.get("name")))
+          for n in skipped:
+              print("SKIPPED: %s (marked skipped by the test itself)" % n)
+          print("TOTAL: tests=%d passed=%d failures=%d errors=%d skipped=%d" % (tot, tot - fail - err - skip, fail, err, skip))
+          EOF
+
+      - name: Upload jar
+        uses: actions/upload-artifact@v4
+        with:
+          name: commons-io-jar
+          path: target/commons-io-2.0.1.jar
+          if-no-files-found: error
