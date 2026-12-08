@@ -18,8 +18,12 @@ package org.apache.commons.io;
 
 import java.io.File;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
+import java.util.List;
 import java.util.Stack;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * General filename and filepath manipulation utilities.
@@ -582,6 +586,15 @@ public class FilenameUtils {
      * <p>
      * The output will be the same irrespective of the machine that the code is running on.
      * ie. both Unix and Windows prefixes are matched regardless.
+     * <p>
+     * Note that a leading // (or \\) is used to indicate a UNC name on Windows.
+     * These must be followed by a server name and a separator.
+     * Server names accept IPv6 addresses or RFC 3986 registered-name syntax, except for empty names and the path segments
+     * <code>.</code> and <code>..</code>.
+     * Percent-encoded octets are preserved without decoding or UTF-8 validation.
+     * Acceptance does not imply compliance with all URI host requirements, DNS validity, or operating-system support.
+     * The path segments <code>.</code> and <code>..</code> are rejected so that normalization cannot preserve them
+     * as an opaque UNC server prefix.
      *
      * @param filename  the filename to find the prefix in, null returns -1
      * @return the length of the prefix, -1 if invalid or null
@@ -633,7 +646,9 @@ public class FilenameUtils {
                 }
                 posUnix = (posUnix == -1 ? posWin : posUnix);
                 posWin = (posWin == -1 ? posUnix : posWin);
-                return Math.min(posUnix, posWin) + 1;
+                int pos = Math.min(posUnix, posWin) + 1;
+                String hostnamePart = filename.substring(2, pos - 1);
+                return isValidHostName(hostnamePart) ? pos : -1;
             } else {
                 return (isSeparator(ch0) ? 1 : 0);
             }
@@ -1363,6 +1378,167 @@ public class FilenameUtils {
         }
 
         return list.toArray( new String[ list.size() ] );
+    }
+
+    /**
+     * Checks whether a string is an accepted UNC server name.
+     *
+     * <p>
+     * Accepts IPv6 addresses and RFC 3986 registered names, including dotted IPv4 addresses. Empty names and the path
+     * segments <code>.</code> and <code>..</code> are rejected even though they match the registered-name grammar.
+     * Percent-encoded octets are preserved literally, without decoding.
+     * This syntax check does not guarantee that the name can be resolved or used by the operating system.
+     * </p>
+     *
+     * <p>
+     * Normalization treats a UNC server prefix as opaque. Rejecting <code>.</code> and <code>..</code> prevents those
+     * path segments from bypassing normalization, preserving the protection for paths such as <code>//../foo</code>
+     * described in IO-556.
+     * </p>
+     *
+     * @param name The non-null server name to validate.
+     * @return true if the name is accepted as a UNC server name.
+     * @see <a href="https://www.rfc-editor.org/rfc/rfc3986#section-3.2.2">RFC 3986, section 3.2.2</a>
+     */
+    private static boolean isValidHostName(String name) {
+        return name.length() != 0 && !".".equals(name) && !"..".equals(name)
+            && (isIPv6Address(name) || isRFC3986HostName(name));
+    }
+
+    private static final Pattern IPV4_PATTERN =
+        Pattern.compile("^(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})$");
+    private static final int IPV4_MAX_OCTET_VALUE = 255;
+
+    // mostly copied from org.apache.commons.validator.routines.InetAddressValidator#isValidInet4Address
+    private static boolean isIPv4Address(String name) {
+        Matcher m = IPV4_PATTERN.matcher(name);
+        if (!m.matches() || m.groupCount() != 4) {
+            return false;
+        }
+
+        // verify that address subgroups are legal
+        for (int i = 1; i < 5; i++) {
+            String ipSegment = m.group(i);
+            if (ipSegment == null || ipSegment.length() == 0) {
+                return false;
+            }
+
+            int iIpSegment = 0;
+
+            try {
+                iIpSegment = Integer.parseInt(ipSegment);
+            } catch(NumberFormatException e) {
+                return false;
+            }
+
+            if (iIpSegment > IPV4_MAX_OCTET_VALUE) {
+                return false;
+            }
+
+            if (ipSegment.length() > 1 && ipSegment.startsWith("0")) {
+                return false;
+            }
+
+        }
+
+        return true;
+    }
+
+    private static final int IPV6_MAX_HEX_GROUPS = 8;
+    private static final int IPV6_MAX_HEX_DIGITS_PER_GROUP = 4;
+    private static final int MAX_UNSIGNED_SHORT = 0xffff;
+    private static final int BASE_16 = 16;
+
+    // copied from org.apache.commons.validator.routines.InetAddressValidator#isValidInet6Address
+    private static boolean isIPv6Address(String inet6Address) {
+        boolean containsCompressedZeroes = inet6Address.contains("::");
+        if (containsCompressedZeroes && (inet6Address.indexOf("::") != inet6Address.lastIndexOf("::"))) {
+            return false;
+        }
+        if ((inet6Address.startsWith(":") && !inet6Address.startsWith("::"))
+                || (inet6Address.endsWith(":") && !inet6Address.endsWith("::"))) {
+            return false;
+        }
+        String[] octets = inet6Address.split(":");
+        if (containsCompressedZeroes) {
+            List<String> octetList = new ArrayList<String>(Arrays.asList(octets));
+            if (inet6Address.endsWith("::")) {
+                // String.split() drops ending empty segments
+                octetList.add("");
+            } else if (inet6Address.startsWith("::") && !octetList.isEmpty()) {
+                octetList.remove(0);
+            }
+            octets = octetList.toArray(new String[octetList.size()]);
+        }
+        if (octets.length > IPV6_MAX_HEX_GROUPS) {
+            return false;
+        }
+        int validOctets = 0;
+        int emptyOctets = 0; // consecutive empty chunks
+        for (int index = 0; index < octets.length; index++) {
+            String octet = octets[index];
+            if (octet.length() == 0) {
+                emptyOctets++;
+                if (emptyOctets > 1) {
+                    return false;
+                }
+            } else {
+                emptyOctets = 0;
+                // Is last chunk an IPv4 address?
+                if (index == octets.length - 1 && octet.contains(".")) {
+                    if (!isIPv4Address(octet)) {
+                        return false;
+                    }
+                    validOctets += 2;
+                    continue;
+                }
+                if (octet.length() > IPV6_MAX_HEX_DIGITS_PER_GROUP) {
+                    return false;
+                }
+                int octetInt = 0;
+                try {
+                    octetInt = Integer.parseInt(octet, BASE_16);
+                } catch (NumberFormatException e) {
+                    return false;
+                }
+                if (octetInt < 0 || octetInt > MAX_UNSIGNED_SHORT) {
+                    return false;
+                }
+            }
+            validOctets++;
+        }
+        if (validOctets > IPV6_MAX_HEX_GROUPS || (validOctets < IPV6_MAX_HEX_GROUPS && !containsCompressedZeroes)) {
+            return false;
+        }
+        return true;
+    }
+
+    // Possessive repetition avoids recursive backtracking for long registered names.
+    private static final Pattern REG_NAME_PATTERN =
+        Pattern.compile("(?:[a-zA-Z0-9._~!$&'()*+,;=-]|%[a-fA-F0-9]{2})*+");
+
+    /**
+     * Checks whether a string matches the registered-name grammar in RFC 3986, section 3.2.2.
+     *
+     * <p>
+     * Accepts zero or more unreserved characters, percent-encoded octets, or sub-delimiters. This is a syntax check,
+     * not DNS or UNC name validation. Empty names, period-only names, and dotted numeric names match this grammar.
+     * Percent-encoded octets are neither decoded nor checked for valid UTF-8. For example, <code>%FF</code> matches the
+     * ABNF grammar but is not a valid UTF-8 sequence. Matching the grammar does not establish compliance with the
+     * additional requirements in RFC 3986 for applications producing URI hosts.
+     * </p>
+     *
+     * <p>
+     * UNC-specific restrictions belong to {@link #isValidHostName(String)}, which rejects empty names and the path
+     * segments <code>.</code> and <code>..</code>.
+     * </p>
+     *
+     * @param name The non-null registered name to validate.
+     * @return true if the name matches the registered-name grammar.
+     * @see <a href="https://www.rfc-editor.org/rfc/rfc3986#section-3.2.2">RFC 3986, section 3.2.2</a>
+     */
+    static boolean isRFC3986HostName(String name) {
+        return REG_NAME_PATTERN.matcher(name).matches();
     }
 
 }
